@@ -1,3 +1,4 @@
+import java.lang.reflect.Field;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -32,6 +33,25 @@ public final class RobotLink {
         void onMessage(String message);
     }
 
+    /**
+     * Everything this UI writes. PipeIPC shares each public field automatically.
+     * Values it only reads (telemetry, acknowledgements) are deliberately not declared.
+     */
+    public static final class ControlVars extends SharedVars {
+        public volatile String control_probe;
+        public volatile Boolean control_enabled;
+        public volatile Double shooter_target_rpm;
+        public volatile Boolean shooter_enabled;
+        public volatile String climber_direction;
+        public volatile Boolean controller_emulation_enabled;
+        public volatile Double controller_left_x, controller_left_y, controller_right_x, controller_right_y;
+        public volatile Double controller_left_trigger, controller_right_trigger, controller_dpad;
+        public volatile Boolean controller_a, controller_b, controller_x, controller_y;
+        public volatile Boolean controller_lb, controller_rb, controller_back, controller_start;
+        public volatile Boolean controller_ls, controller_rs;
+        public ControlVars(Client client) { super(client); }
+    }
+
     private static final String[] AXES = {
         "controller_left_x", "controller_left_y", "controller_right_x", "controller_right_y",
         "controller_left_trigger", "controller_right_trigger"};
@@ -55,7 +75,8 @@ public final class RobotLink {
 
     // Everything below is touched only on the io thread.
     private Client client;
-    private SharedVars shared;
+    private ControlVars shared;
+    private final Map<String, Object> wanted = new LinkedHashMap<>();
     private State state = State.DISCONNECTED;
     private boolean enabled, emulating, shooterOn;
     private Integer climberTarget;
@@ -238,7 +259,8 @@ public final class RobotLink {
     private void open() throws InterruptedException {
         client = new Client(PIPE_NAME);
         client.connect();
-        shared = new SharedVars(client);
+        shared = new ControlVars(client);
+        pause(100); // Let the first background sync finish before assigning fields.
 
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline && !Boolean.TRUE.equals(read("ipc_available"))) Thread.sleep(50);
@@ -262,6 +284,7 @@ public final class RobotLink {
 
     private void tick() {
         try {
+            reassert();
             if (!client.isConnected() || !Boolean.TRUE.equals(read("ipc_available"))) {
                 drop("Lost the robot backend.");
                 return;
@@ -381,7 +404,9 @@ public final class RobotLink {
         if (state == State.DISCONNECTED) return;
         try {
             stopAll(true);
-            pause(150);
+            pause(50);
+            reassert();
+            pause(100);
         } catch (Throwable error) {
             message("Cleanup warning: " + describe(error));
         }
@@ -407,6 +432,7 @@ public final class RobotLink {
         try { if (client != null) client.close(); } catch (Throwable ignored) { /* already gone */ }
         shared = null;
         client = null;
+        wanted.clear();
         state = State.DISCONNECTED;
         enabled = emulating = shooterOn = false;
         climberTarget = null;
@@ -456,13 +482,27 @@ public final class RobotLink {
         return read("telemetry") instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of();
     }
 
-    private Object read(String key) {
-        return shared != null && shared.contains(key) ? shared.get(key) : null;
+    private Object read(String key) { return shared == null ? null : shared.get(key); }
+
+    /** Assigns a ControlVars field. PipeIPC only sends it if the value changed. */
+    private void put(String key, Object value) {
+        if (!key.equals("control_probe")) wanted.put(key, value);
+        assign(key, value);
     }
 
-    /** Writes only when the value changes, so the 30 Hz keyboard loop does not flood the pipe. */
-    private void put(String key, Object value) {
-        if (!value.equals(read(key))) shared.set(key, value);
+    /**
+     * SharedVars can overwrite a field assigned while it is applying an incoming update,
+     * which would silently lose a command. Re-apply anything that did not stick.
+     */
+    private void reassert() { wanted.forEach(this::assign); }
+
+    private void assign(String key, Object value) {
+        try {
+            Field field = ControlVars.class.getField(key);
+            if (!value.equals(field.get(shared))) field.set(shared, value);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("No shared field named " + key, e);
+        }
     }
 
     private static double number(Object value) { return value instanceof Number n ? n.doubleValue() : 0; }

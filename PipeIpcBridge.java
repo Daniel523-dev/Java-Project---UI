@@ -2,13 +2,39 @@ package frc.robot.ipc;
 import pipeipc.Client;
 import pipeipc.Server;
 import pipeipc.SharedVars;
+import java.lang.reflect.Field;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Objects;
 public final class PipeIpcBridge implements AutoCloseable {
+    public static final class RobotVars extends SharedVars {
+        public volatile Boolean ipc_available;
+        public volatile String ipc_error;
+        public volatile Boolean control_enabled;
+        public volatile String control_probe;
+        public volatile String control_probe_ack;
+        public volatile Double shooter_target_rpm;
+        public volatile Boolean shooter_enabled;
+        public volatile String climber_direction;
+        public volatile Boolean controller_emulation_enabled;
+        public volatile Double controller_forward;
+        public volatile Double controller_right;
+        public volatile Double controller_left_x;
+        public volatile Double controller_left_y;
+        public volatile Double controller_right_x;
+        public volatile Double controller_right_y;
+        public volatile Double controller_left_trigger;
+        public volatile Double controller_right_trigger;
+        public volatile Double controller_dpad;
+        public volatile Boolean controller_a, controller_b, controller_x, controller_y;
+        public volatile Boolean controller_lb, controller_rb, controller_back, controller_start;
+        public volatile Boolean controller_ls, controller_rs;
+        public volatile Map<String, Object> telemetry;
+        public RobotVars(Client client) { super(client); }
+    }
     private Server server;
     private Client client;
-    private SharedVars shared;
+    private RobotVars shared;
+    private final Map<String, Field> fields = new LinkedHashMap<>();
     private boolean available;
     public PipeIpcBridge(String name) {
         if (!System.getProperty("os.name", "").toLowerCase().contains("win")) {
@@ -20,9 +46,10 @@ public final class PipeIpcBridge implements AutoCloseable {
             server.start();
             client = new Client(name);
             client.connect();
-            shared = new SharedVars(client);
-            shared.set("ipc_available", true);
-            shared.set("ipc_error", "");
+            shared = new RobotVars(client);
+            for (Field field : RobotVars.class.getFields()) fields.put(field.getName(), field);
+            shared.ipc_available = true;
+            shared.ipc_error = "";
             available = true;
             System.out.println("PipeIPC connected: " + name);
         } catch (Throwable error) {
@@ -34,27 +61,29 @@ public final class PipeIpcBridge implements AutoCloseable {
     public synchronized boolean isAvailable() { return available; }
     public synchronized void set(String key, Object value) {
         if (!available || shared == null) return;
-        try { write(key, value); }
-        catch (Throwable error) { fail("write", error); }
+        Field field = fields.get(key);
+        if (field == null) return;
+        try {
+            if (value instanceof Number number && field.getType() == Double.class)
+                value = number.doubleValue();
+            field.set(shared, value);
+        } catch (Throwable error) {
+            fail("write", error);
+        }
     }
     public synchronized Object get(String key) {
         if (!available || shared == null) return null;
-        try { return read(key); }
+        try { return shared.get(key, null); }
         catch (Throwable error) {
             fail("read", error);
             return null;
         }
     }
     public synchronized void publish(Map<String, Object> values) {
-        set("telemetry", new LinkedHashMap<>(values));
-        set("ipc_available", true);
-        set("ipc_error", "");
-    }
-    // SharedVars.get throws for a key nobody has written yet, so check first.
-    private Object read(String key) { return shared.contains(key) ? shared.get(key) : null; }
-    // Every set is sent over the pipe, so skip values that have not changed.
-    private void write(String key, Object value) {
-        if (!Objects.equals(value, read(key))) shared.set(key, value);
+        if (!available || shared == null) return;
+        shared.telemetry = new LinkedHashMap<>(values);
+        shared.ipc_available = true;
+        shared.ipc_error = "";
     }
     private void fail(String operation, Throwable error) {
         available = false;
@@ -72,9 +101,10 @@ public final class PipeIpcBridge implements AutoCloseable {
         shared = null;
         client = null;
         server = null;
+        fields.clear();
     }
     @Override public synchronized void close() {
-        set("ipc_available", false);
+        if (shared != null && available) shared.ipc_available = false;
         available = false;
         closeQuietly();
     }
